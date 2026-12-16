@@ -84,12 +84,12 @@ Build a two-sided rehabilitation platform connecting ankle biomechanics monitori
 
 ### PHASE 2: Relational schema, migrations, and seed infrastructure — FOUNDATION
 
-1. Configure PostgreSQL, SQLAlchemy, Alembic, and transaction-scoped database sessions.
-2. Model `users`, `patient_profiles`, `clinician_profiles`, and `care_relationships` with explicit active/inactive relationship states.
-3. Model `sensor_sources`, `recording_sessions`, `sensor_readings`, and `derived_metrics` with timestamps, units, provenance, quality status, and analysis version.
-4. Model `rehab_plans`, immutable `rehab_plan_versions`, `plan_exercises`, `exercise_library_items`, `exercise_assignments`, and `exercise_logs`.
-5. Model `conversations`, `messages`, `threshold_policies`, `monitoring_events`, `notifications`, and `audit_events`.
-6. Establish foreign keys, unique constraints, sensible indexes, cascade/restrict rules, and clear ownership semantics; avoid deleting medical-like histories by accident.
+1. Configure PostgreSQL, SQLAlchemy, Alembic, and transaction-scoped database sessions.-
+2. Model `users`, `patient_profiles`, `clinician_profiles`, and `care_relationships` with explicit active/inactive relationship states.-
+3. Model `sensor_sources`, `recording_sessions`, `sensor_readings`, and `derived_metrics` with timestamps, units, provenance, quality status, and analysis version.-
+4. Model `rehab_plans`, immutable `rehab_plan_versions`, `plan_exercises`, `exercise_library_items`, `exercise_assignments`, and `exercise_logs`.-
+5. Model `conversations`, `messages`, `threshold_policies`, `monitoring_events`, `notifications`, and `audit_events`.-
+6. Establish foreign keys, unique constraints, sensible indexes, cascade/restrict rules, and clear ownership semantics; avoid deleting medical-like histories by accident.-
 7. Define server-managed timestamps, optimistic concurrency/version fields for mutable plans, and event state transitions.
 8. Create initial and rollback-capable Alembic migrations; verify upgrade from an empty database.
 9. Implement idempotent seed scripts for exactly two fictional linked accounts, an ankle profile, an initial plan, exercise catalog, and representative history.
