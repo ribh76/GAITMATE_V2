@@ -8,9 +8,11 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
@@ -32,6 +34,7 @@ class RehabPlan(IdMixin, UpdatedAtMixin, Base):
             ondelete="RESTRICT",
         ),
         CheckConstraint("status IN ('draft', 'active', 'archived')", name="status_allowed"),
+        CheckConstraint("row_version >= 1", name="row_version_positive"),
         Index("ix_rehab_plans_patient_status", "patient_id", "status"),
     )
 
@@ -44,6 +47,10 @@ class RehabPlan(IdMixin, UpdatedAtMixin, Base):
     )
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="draft", nullable=False)
+    row_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1"), nullable=False
+    )
+    __mapper_args__ = {"version_id_col": row_version}
 
 
 class RehabPlanVersion(IdMixin, CreatedAtMixin, Base):

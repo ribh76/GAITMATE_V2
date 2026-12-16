@@ -8,6 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: postgresql+psycopg://gaitmate:gaitmate_dev@localhost:5432/gaitmate
+      GAITMATE_TEST_POSTGRES_URL: postgresql+psycopg://gaitmate:gaitmate_dev@localhost:5432/gaitmate
     services:
       postgres:
         image: postgres:17-alpine

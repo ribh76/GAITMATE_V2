@@ -1,11 +1,14 @@
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from decimal import Decimal
+from os import environ
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, event, inspect, select
+from sqlalchemy import Engine, create_engine, event, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -14,15 +17,23 @@ from gaitmate_api.db.models import (
     CareRelationship,
     ClinicianProfile,
     ExerciseLibraryItem,
+    MonitoringEvent,
     PatientProfile,
     PlanExercise,
     RecordingSession,
     RehabPlan,
     RehabPlanVersion,
     SensorSource,
+    ThresholdPolicy,
     User,
 )
 from gaitmate_api.db.session import transaction
+from gaitmate_api.services.state import (
+    InvalidTransitionError,
+    VersionConflictError,
+    transition_monitoring_event,
+    update_rehab_plan,
+)
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 
@@ -47,9 +58,11 @@ def _factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
-def _identity_pair(session: Session) -> tuple[User, User]:
-    patient = User(email="patient@example.test", password_hash="test-hash", role="patient")
-    clinician = User(email="clinician@example.test", password_hash="test-hash", role="clinician")
+def _identity_pair(session: Session, suffix: str = "") -> tuple[User, User]:
+    patient = User(email=f"patient{suffix}@example.test", password_hash="test-hash", role="patient")
+    clinician = User(
+        email=f"clinician{suffix}@example.test", password_hash="test-hash", role="clinician"
+    )
     session.add_all([patient, clinician])
     session.flush()
     session.add_all(
@@ -227,3 +240,202 @@ def test_published_plan_and_exercises_are_immutable(database: tuple[Engine, Conf
         assert exercise is not None
         exercise.position = 2
         session.flush()
+
+
+def test_plan_versions_reject_stale_writes_and_preserve_creation_time(
+    database: tuple[Engine, Config],
+) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+    with transaction(factory) as session:
+        patient, clinician = _identity_pair(session)
+        relationship = CareRelationship(patient_id=patient.id, clinician_id=clinician.id)
+        session.add(relationship)
+        session.flush()
+        plan = RehabPlan(
+            relationship_id=relationship.id,
+            patient_id=patient.id,
+            clinician_id=clinician.id,
+            title="Original",
+        )
+        session.add(plan)
+        session.flush()
+        plan_id = plan.id
+        created_at = plan.created_at
+        assert plan.row_version == 1
+
+    with factory() as first, factory() as second:
+        first_plan = first.get(RehabPlan, plan_id)
+        second_plan = second.get(RehabPlan, plan_id)
+        assert first_plan is not None and second_plan is not None
+        saved = update_rehab_plan(first, plan_id, 1, title="First edit")
+        assert saved.row_version == 2
+        first.commit()
+        with pytest.raises(VersionConflictError):
+            update_rehab_plan(second, plan_id, 1, title="Stale edit")
+        second.rollback()
+
+    with transaction(factory) as session:
+        plan = session.get(RehabPlan, plan_id)
+        assert plan is not None
+        assert plan.title == "First edit"
+        assert plan.created_at == created_at
+        assert plan.updated_at >= plan.created_at
+        with pytest.raises(VersionConflictError):
+            update_rehab_plan(session, plan_id, 1, title="Old form")
+
+    with pytest.raises(IntegrityError), transaction(factory) as session:
+        session.execute(update(RehabPlan).where(RehabPlan.id == plan_id).values(title="No version"))
+
+    with pytest.raises(IntegrityError), transaction(factory) as session:
+        session.execute(
+            update(RehabPlan)
+            .where(RehabPlan.id == plan_id)
+            .values(
+                created_at=datetime(2000, 1, 1, tzinfo=UTC), row_version=RehabPlan.row_version + 1
+            )
+        )
+
+
+def _monitoring_event(factory: sessionmaker[Session], suffix: str = "") -> tuple[UUID, UUID]:
+    with transaction(factory) as session:
+        patient, clinician = _identity_pair(session, suffix)
+        relationship = CareRelationship(patient_id=patient.id, clinician_id=clinician.id)
+        source = SensorSource(
+            patient_id=patient.id, name="Demo replay", kind="replay", provenance="fixture"
+        )
+        session.add_all([relationship, source])
+        session.flush()
+        recording = RecordingSession(
+            source_id=source.id,
+            patient_id=patient.id,
+            started_at=datetime.now(UTC),
+            provenance="fixture",
+        )
+        policy = ThresholdPolicy(
+            relationship_id=relationship.id,
+            patient_id=patient.id,
+            clinician_id=clinician.id,
+            ligament="ATFL",
+            metric_name="max_strain",
+            comparator="gte",
+            threshold_value=Decimal("8.0"),
+            unit="demo-unit",
+            version=1,
+            analysis_version="demo-v1",
+            started_at=datetime.now(UTC),
+        )
+        session.add_all([recording, policy])
+        session.flush()
+        monitoring_event = MonitoringEvent(
+            patient_id=patient.id,
+            policy_id=policy.id,
+            session_id=recording.id,
+            observed_at=datetime.now(UTC),
+            observed_value=Decimal("8.1"),
+            unit="demo-unit",
+            analysis_version="demo-v1",
+            explanation="Demo threshold crossed",
+        )
+        session.add(monitoring_event)
+        session.flush()
+        return monitoring_event.id, clinician.id
+
+
+def test_event_transition_sequence_and_actor(database: tuple[Engine, Config]) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+    event_id, clinician_id = _monitoring_event(factory)
+
+    with transaction(factory) as session:
+        with pytest.raises(InvalidTransitionError):
+            transition_monitoring_event(session, event_id, 1, "resolved", clinician_id)
+        with pytest.raises(PermissionError):
+            transition_monitoring_event(session, event_id, 1, "acknowledged", uuid4())
+        acknowledged = transition_monitoring_event(
+            session, event_id, 1, "acknowledged", clinician_id
+        )
+        assert acknowledged.status == "acknowledged"
+        assert acknowledged.row_version == 2
+        assert acknowledged.acknowledged_at is not None
+        assert acknowledged.acknowledged_by_clinician_id == clinician_id
+        assert acknowledged.resolved_at is None
+
+    with transaction(factory) as session:
+        with pytest.raises(VersionConflictError):
+            transition_monitoring_event(session, event_id, 1, "resolved", clinician_id)
+        resolved = transition_monitoring_event(session, event_id, 2, "resolved", clinician_id)
+        assert resolved.status == "resolved"
+        assert resolved.row_version == 3
+        assert resolved.resolved_at is not None
+        assert resolved.resolved_at >= resolved.acknowledged_at
+        assert resolved.resolved_by_clinician_id == clinician_id
+        with pytest.raises(InvalidTransitionError):
+            transition_monitoring_event(session, event_id, 3, "acknowledged", clinician_id)
+
+    with pytest.raises(IntegrityError), transaction(factory) as session:
+        session.execute(
+            update(MonitoringEvent)
+            .where(MonitoringEvent.id == event_id)
+            .values(status="open", row_version=MonitoringEvent.row_version + 1)
+        )
+
+
+def test_database_rejects_skipping_acknowledgement(database: tuple[Engine, Config]) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+    event_id, clinician_id = _monitoring_event(factory)
+
+    with pytest.raises(IntegrityError), transaction(factory) as session:
+        monitoring_event = session.get(MonitoringEvent, event_id)
+        assert monitoring_event is not None
+        monitoring_event.status = "resolved"
+        monitoring_event.acknowledged_at = datetime.now(UTC)
+        monitoring_event.acknowledged_by_clinician_id = clinician_id
+        monitoring_event.resolved_at = datetime.now(UTC)
+        monitoring_event.resolved_by_clinician_id = clinician_id
+        session.flush()
+
+
+def test_postgres_timestamp_and_event_guards() -> None:
+    url = environ.get("GAITMATE_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("PostgreSQL test URL not configured")
+    engine = create_engine(url)
+    factory = _factory(engine)
+    suffix = f"-{uuid4().hex}"
+    past = datetime(2000, 1, 1, tzinfo=UTC)
+    try:
+        with transaction(factory) as session:
+            user = User(
+                email=f"timestamp{suffix}@example.test",
+                password_hash="test-hash",
+                role="patient",
+                created_at=past,
+                updated_at=past,
+            )
+            session.add(user)
+            session.flush()
+            session.refresh(user)
+            assert user.created_at > past
+            assert user.updated_at > past
+
+        event_id, clinician_id = _monitoring_event(factory, suffix)
+        with pytest.raises(IntegrityError), transaction(factory) as session:
+            monitoring_event = session.get(MonitoringEvent, event_id)
+            assert monitoring_event is not None
+            monitoring_event.status = "resolved"
+            monitoring_event.acknowledged_at = past
+            monitoring_event.acknowledged_by_clinician_id = clinician_id
+            monitoring_event.resolved_at = past
+            monitoring_event.resolved_by_clinician_id = clinician_id
+            session.flush()
+
+        with transaction(factory) as session:
+            acknowledged = transition_monitoring_event(
+                session, event_id, 1, "acknowledged", clinician_id
+            )
+            assert acknowledged.acknowledged_at is not None
+            assert acknowledged.acknowledged_at > past
+    finally:
+        engine.dispose()

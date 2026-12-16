@@ -9,10 +9,12 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
@@ -103,6 +105,20 @@ class MonitoringEvent(IdMixin, UpdatedAtMixin, Base):
             ondelete="RESTRICT",
         ),
         CheckConstraint("status IN ('open', 'acknowledged', 'resolved')", name="status_allowed"),
+        CheckConstraint("row_version >= 1", name="row_version_positive"),
+        CheckConstraint(
+            "(status = 'open' AND acknowledged_at IS NULL AND resolved_at IS NULL "
+            "AND acknowledged_by_clinician_id IS NULL AND resolved_by_clinician_id IS NULL) OR "
+            "(status = 'acknowledged' AND acknowledged_at IS NOT NULL AND resolved_at IS NULL "
+            "AND acknowledged_by_clinician_id IS NOT NULL AND resolved_by_clinician_id IS NULL) OR "
+            "(status = 'resolved' AND acknowledged_at IS NOT NULL AND resolved_at IS NOT NULL "
+            "AND acknowledged_by_clinician_id IS NOT NULL "
+            "AND resolved_by_clinician_id IS NOT NULL)",
+            name="state_timestamps_consistent",
+        ),
+        CheckConstraint(
+            "resolved_at IS NULL OR resolved_at >= acknowledged_at", name="resolution_after_ack"
+        ),
         Index(
             "ix_monitoring_events_patient_status_observed", "patient_id", "status", "observed_at"
         ),
@@ -119,7 +135,27 @@ class MonitoringEvent(IdMixin, UpdatedAtMixin, Base):
     unit: Mapped[str] = mapped_column(String(32), nullable=False)
     analysis_version: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="open", nullable=False)
+    row_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1"), nullable=False
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_by_clinician_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "clinician_profiles.user_id",
+            name="fk_monitoring_events_ack_clinician",
+            ondelete="RESTRICT",
+        )
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_by_clinician_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "clinician_profiles.user_id",
+            name="fk_monitoring_events_resolve_clinician",
+            ondelete="RESTRICT",
+        )
+    )
     explanation: Mapped[str] = mapped_column(Text, nullable=False)
+    __mapper_args__ = {"version_id_col": row_version}
 
 
 class Notification(IdMixin, CreatedAtMixin, Base):

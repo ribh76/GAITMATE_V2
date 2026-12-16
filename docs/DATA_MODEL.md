@@ -40,6 +40,39 @@ by their source, plus a quality status (`good`, `suspect`, or `rejected`). The
 original CSV has unverified units and clinical validity; replay services must
 label it as demo data.
 
+## Timestamps, concurrent edits, and event states
+
+The database assigns `created_at` to every row. PostgreSQL triggers preserve it
+on updates and assign `updated_at` to mutable rows from the database clock.
+SQLite tests preserve `created_at`; SQLAlchemy updates `updated_at` with a SQL
+clock expression. Callers should never send or set either timestamp. Transition
+times also come from the database clock. PostgreSQL overrides any supplied
+transition time; the service uses SQL `now()` for SQLite tests.
+
+`rehab_plans.row_version` starts at 1 and increments once for each update.
+`update_rehab_plan()` requires the version the caller read. A stale version
+raises `VersionConflictError`; SQLAlchemy also detects a competing update that
+commits between read and write. The same version rule applies to monitoring
+events. Future endpoints should return the current `row_version`, require it on
+edits, and map a conflict to HTTP 409. A no-op plan edit leaves the version alone.
+
+Monitoring events follow this sequence:
+
+```mermaid
+stateDiagram-v2
+  [*] --> open
+  open --> acknowledged: assigned clinician
+  acknowledged --> resolved: assigned clinician
+```
+
+`resolved` is terminal. Acknowledgement and resolution store the responsible
+clinician and database time. Check constraints require state and timestamp
+fields to agree, and database triggers reject skipped or reversed transitions.
+`transition_monitoring_event()` checks the policy clinician and expected row
+version before changing state. The upgrade refuses existing acknowledged or
+resolved rows because their historical actor and transition time cannot be
+reconstructed safely; migrate those rows explicitly if any exist.
+
 ## Database commands
 
 After starting PostgreSQL with `docker compose -f infra/compose.yaml up -d --wait db`
@@ -55,8 +88,9 @@ and installing API dependencies, run:
 container also upgrades before serving. Alembic reads `DATABASE_URL` from `.env`
 or the environment. Revision files are in
 `apps/api/src/gaitmate_api/migrations/versions` and are included in the API wheel.
-Downgrading the initial revision drops every domain table and its data; use that
-only against a disposable local database.
+Downgrading the lifecycle revision discards row versions and event transition
+actors and times. Downgrading the initial revision drops every domain table and
+its data. Use downgrades only against a disposable local database.
 
 Use `transaction()` for standalone operations and `get_session()` as the FastAPI
 dependency. Both commit when the block completes and roll back when an exception
