@@ -1,5 +1,4 @@
 from flask import Blueprint
-
 from V1_reference.backend.services.csv_loader import (
     get_all_rows,
     get_latest_ligament_payload,
@@ -7,7 +6,6 @@ from V1_reference.backend.services.csv_loader import (
     get_row_by_time,
 )
 from V1_reference.backend.utils.response_helpers import not_found, ok, server_error
-
 
 sensor_bp = Blueprint("sensor", __name__)
 

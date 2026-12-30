@@ -1,8 +1,9 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -38,12 +39,20 @@ class PatientProfile(IdMixin, UpdatedAtMixin, Base):
             ["user_id", "user_role"], ["users.id", "users.role"], ondelete="RESTRICT"
         ),
         CheckConstraint("user_role = 'patient'", name="role_patient"),
+        CheckConstraint(
+            "affected_side IS NULL OR affected_side IN ('left', 'right', 'bilateral')",
+            name="affected_side_allowed",
+        ),
     )
 
     user_id: Mapped[UUID] = mapped_column(unique=True, nullable=False)
     user_role: Mapped[str] = mapped_column(String(16), default="patient", nullable=False)
     display_name: Mapped[str] = mapped_column(String(160), nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
+    affected_side: Mapped[str | None] = mapped_column(String(16))
+    rehabilitation_started_on: Mapped[date | None] = mapped_column(Date)
+    limitations: Mapped[str | None] = mapped_column(String(500))
+    rehabilitation_goals: Mapped[str | None] = mapped_column(String(500))
 
 
 class ClinicianProfile(IdMixin, UpdatedAtMixin, Base):

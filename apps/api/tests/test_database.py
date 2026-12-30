@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from os import environ
 from pathlib import Path
@@ -8,16 +8,22 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, event, inspect, select, update
+from sqlalchemy import Engine, create_engine, event, func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from gaitmate_api.db.base import Base
 from gaitmate_api.db.models import (
+    AuditEvent,
     CareRelationship,
     ClinicianProfile,
+    DerivedMetric,
+    ExerciseAssignment,
     ExerciseLibraryItem,
+    ExerciseLog,
+    Message,
     MonitoringEvent,
+    Notification,
     PatientProfile,
     PlanExercise,
     RecordingSession,
@@ -28,6 +34,7 @@ from gaitmate_api.db.models import (
     User,
 )
 from gaitmate_api.db.session import transaction
+from gaitmate_api.seed import CLINICIAN_EMAIL, PATIENT_EMAIL, seed_demo_data
 from gaitmate_api.services.state import (
     InvalidTransitionError,
     VersionConflictError,
@@ -437,5 +444,81 @@ def test_postgres_timestamp_and_event_guards() -> None:
             )
             assert acknowledged.acknowledged_at is not None
             assert acknowledged.acknowledged_at > past
+
+        with transaction(factory) as session:
+            first_seed = seed_demo_data(session)
+            assert first_seed.created_rows == 29
+        with transaction(factory) as session:
+            second_seed = seed_demo_data(session)
+            assert second_seed.created_rows == 0
     finally:
         engine.dispose()
+
+
+def test_demo_seed_is_complete_and_idempotent(database: tuple[Engine, Config]) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+
+    with transaction(factory) as session:
+        first = seed_demo_data(session)
+        assert first.created_rows == 29
+
+    with transaction(factory) as session:
+        patient_profile = session.scalar(
+            select(PatientProfile).where(PatientProfile.user_id == first.patient_id)
+        )
+        relationship = session.get(CareRelationship, first.relationship_id)
+        plan = session.get(RehabPlan, first.plan_id)
+        assert patient_profile is not None and relationship is not None and plan is not None
+        patient_profile.display_name = "Changed locally"
+        relationship.status = "inactive"
+        relationship.ended_at = datetime.now(UTC)
+        plan.title = "Changed locally"
+
+    with transaction(factory) as session:
+        second = seed_demo_data(session)
+        assert second.patient_id == first.patient_id
+        assert second.clinician_id == first.clinician_id
+        assert second.relationship_id == first.relationship_id
+        assert second.plan_id == first.plan_id
+        assert second.created_rows == 0
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(User)) == 2
+        assert set(session.scalars(select(User.email))) == {PATIENT_EMAIL, CLINICIAN_EMAIL}
+        relationship = session.get(CareRelationship, first.relationship_id)
+        assert relationship is not None
+        assert relationship.status == "active"
+        assert relationship.patient_id == first.patient_id
+        assert relationship.clinician_id == first.clinician_id
+
+        patient_profile = session.scalar(
+            select(PatientProfile).where(PatientProfile.user_id == first.patient_id)
+        )
+        assert patient_profile is not None
+        assert patient_profile.display_name == "Maya Rivera (Fictional)"
+        assert patient_profile.affected_side == "right"
+        assert patient_profile.rehabilitation_started_on == date(2026, 1, 5)
+        assert patient_profile.limitations
+        assert patient_profile.rehabilitation_goals
+
+        assert session.scalar(select(func.count()).select_from(ExerciseLibraryItem)) == 3
+        assert session.scalar(select(func.count()).select_from(RehabPlan)) == 1
+        plan = session.get(RehabPlan, first.plan_id)
+        assert plan is not None
+        assert plan.title == "Right Ankle Stability — Demo Plan"
+        plan_version = session.scalar(select(RehabPlanVersion))
+        assert plan_version is not None
+        assert plan_version.published_at is not None
+        assert session.scalar(select(func.count()).select_from(PlanExercise)) == 3
+        assert session.scalar(select(func.count()).select_from(ExerciseAssignment)) == 2
+        assert session.scalar(select(func.count()).select_from(ExerciseLog)) == 1
+        assert session.scalar(select(func.count()).select_from(Message)) == 2
+        assert session.scalar(select(func.count()).select_from(RecordingSession)) == 1
+        assert session.scalar(select(func.count()).select_from(DerivedMetric)) == 1
+        monitoring_event = session.scalar(select(MonitoringEvent))
+        assert monitoring_event is not None
+        assert monitoring_event.status == "acknowledged"
+        assert monitoring_event.acknowledged_by_clinician_id == first.clinician_id
+        assert session.scalar(select(func.count()).select_from(Notification)) == 1
+        assert session.scalar(select(func.count()).select_from(AuditEvent)) == 3

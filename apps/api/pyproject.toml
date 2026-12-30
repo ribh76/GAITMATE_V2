@@ -26,6 +26,9 @@ dev = [
   "ruff>=0.11,<1",
 ]
 
+[project.scripts]
+gaitmate-seed = "gaitmate_api.seed:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

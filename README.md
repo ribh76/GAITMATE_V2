@@ -46,6 +46,7 @@ PostgreSQL by default; the API container is available with `--profile api`.
 | Start database only | `docker compose -f infra/compose.yaml up -d --wait db` |
 | Start database and container API | `docker compose -f infra/compose.yaml --profile api up -d --build --wait` |
 | Stop containers | `docker compose -f infra/compose.yaml --profile api down` |
+| Migrate and seed fictional demo data | `./scripts/seed_demo.sh` |
 | Run local API | `.venv/bin/uvicorn gaitmate_api.main:app --reload --host 127.0.0.1 --port 8000` |
 | Run local web app | `npm --prefix apps/web run dev` |
 | Backend checks | `.venv/bin/ruff check apps/api && .venv/bin/ruff format --check apps/api && .venv/bin/mypy apps/api/src && .venv/bin/pytest apps/api/tests` |

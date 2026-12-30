@@ -97,3 +97,22 @@ dependency. Both commit when the block completes and roll back when an exception
 escapes. Services should keep a single session per request and avoid committing
 inside helper functions.
 
+## Fictional demo seed
+
+Run `./scripts/seed_demo.sh` after PostgreSQL is available. It migrates the
+database and reconciles a deterministic demo dataset. Bootstrap runs the same
+seed automatically. Repeated runs use fixed UUIDs and natural-key checks, create
+no duplicate rows, and restore mutable demo labels and active states. A row that
+occupies a deterministic ID with incompatible ownership causes the seed to fail
+instead of overwriting unrelated data.
+
+On a fresh database the seed creates exactly two users: fictional patient Maya
+Rivera and fictional clinician Dr. Elena Park, linked by one active care
+relationship. Their `example.test` addresses cannot receive mail, and the stored
+password marker is deliberately unusable until authentication is implemented.
+The ankle profile describes a simulated right-ankle scenario. Representative
+history includes a three-item exercise catalog, one published plan, assignments
+and an exercise log, a conversation, a labeled fixture replay and metric, an
+acknowledged threshold event, notification, and audit history. Measurements and
+clinical-sounding details are explicitly demonstrative or fictional.
+
