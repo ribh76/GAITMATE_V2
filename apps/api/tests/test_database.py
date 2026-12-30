@@ -17,6 +17,7 @@ from gaitmate_api.db.models import (
     AuditEvent,
     CareRelationship,
     ClinicianProfile,
+    Conversation,
     DerivedMetric,
     ExerciseAssignment,
     ExerciseLibraryItem,
@@ -29,6 +30,7 @@ from gaitmate_api.db.models import (
     RecordingSession,
     RehabPlan,
     RehabPlanVersion,
+    SensorReading,
     SensorSource,
     ThresholdPolicy,
     User,
@@ -137,6 +139,259 @@ def test_roles_relationships_and_restrict_delete(database: tuple[Engine, Config]
         assert relationship is not None
         relationship.status = "inactive"
         session.flush()  # ended_at is required for inactive relationships
+
+
+def test_domain_check_constraints_reject_invalid_rows(database: tuple[Engine, Config]) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+
+    with pytest.raises(IntegrityError), transaction(factory) as session:
+        session.add(User(email="MixedCase@example.test", password_hash="test-hash", role="patient"))
+        session.flush()
+
+    with transaction(factory) as session:
+        patient, _ = _identity_pair(session)
+        patient_id = patient.id
+
+    started_at = datetime(2026, 1, 12, 17, 0, tzinfo=UTC)
+    with pytest.raises(IntegrityError), transaction(factory) as session:
+        source = SensorSource(
+            patient_id=patient_id, name="Invalid recording", kind="replay", provenance="fixture"
+        )
+        session.add(source)
+        session.flush()
+        session.add(
+            RecordingSession(
+                source_id=source.id,
+                patient_id=patient_id,
+                started_at=started_at,
+                ended_at=started_at.replace(hour=16),
+                provenance="fixture",
+            )
+        )
+        session.flush()
+
+
+def test_unique_constraints_prevent_domain_duplicates(database: tuple[Engine, Config]) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+    started_at = datetime(2026, 1, 12, 17, 0, tzinfo=UTC)
+
+    with transaction(factory) as session:
+        patient, clinician = _identity_pair(session)
+        relationship = CareRelationship(patient_id=patient.id, clinician_id=clinician.id)
+        source = SensorSource(
+            patient_id=patient.id, name="Demo replay", kind="replay", provenance="fixture"
+        )
+        session.add_all([relationship, source])
+        session.flush()
+        plan = RehabPlan(
+            relationship_id=relationship.id,
+            patient_id=patient.id,
+            clinician_id=clinician.id,
+            title="Demo plan",
+        )
+        recording = RecordingSession(
+            source_id=source.id,
+            patient_id=patient.id,
+            started_at=started_at,
+            provenance="fixture",
+        )
+        policy = ThresholdPolicy(
+            relationship_id=relationship.id,
+            patient_id=patient.id,
+            clinician_id=clinician.id,
+            ligament="ATFL",
+            metric_name="max_strain",
+            comparator="gte",
+            threshold_value=Decimal("8.0"),
+            unit="demo-unit",
+            version=1,
+            analysis_version="demo-v1",
+            started_at=started_at,
+        )
+        session.add_all([plan, recording, policy])
+        session.flush()
+        session.add_all(
+            [
+                RehabPlanVersion(
+                    plan_id=plan.id,
+                    version_number=1,
+                    authored_by_clinician_id=clinician.id,
+                    summary="Initial",
+                ),
+                SensorReading(
+                    session_id=recording.id,
+                    sequence=0,
+                    captured_at=started_at,
+                    channel="ATFL-demo",
+                    value=Decimal("2.3"),
+                    unit="demo-unit",
+                    provenance="fixture",
+                ),
+                Conversation(relationship_id=relationship.id),
+            ]
+        )
+        session.flush()
+        patient_id = patient.id
+        clinician_id = clinician.id
+        relationship_id = relationship.id
+        plan_id = plan.id
+        recording_id = recording.id
+
+    duplicate_rows = (
+        User(email="patient@example.test", password_hash="other-hash", role="patient"),
+        RehabPlanVersion(
+            plan_id=plan_id,
+            version_number=1,
+            authored_by_clinician_id=clinician_id,
+            summary="Duplicate version",
+        ),
+        SensorReading(
+            session_id=recording_id,
+            sequence=0,
+            captured_at=started_at,
+            channel="ATFL-demo",
+            value=Decimal("9.9"),
+            unit="demo-unit",
+            provenance="duplicate fixture row",
+        ),
+        ThresholdPolicy(
+            relationship_id=relationship_id,
+            patient_id=patient_id,
+            clinician_id=clinician_id,
+            ligament="ATFL",
+            metric_name="max_strain",
+            comparator="gte",
+            threshold_value=Decimal("9.0"),
+            unit="demo-unit",
+            version=1,
+            analysis_version="demo-v2",
+            started_at=started_at,
+        ),
+        Conversation(relationship_id=relationship_id),
+    )
+    for duplicate in duplicate_rows:
+        with pytest.raises(IntegrityError), transaction(factory) as session:
+            session.add(duplicate)
+            session.flush()
+
+
+def test_composite_relationship_constraints_reject_cross_owner_links(
+    database: tuple[Engine, Config],
+) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+    observed_at = datetime(2026, 1, 12, 17, 0, tzinfo=UTC)
+
+    with transaction(factory) as session:
+        first_patient, first_clinician = _identity_pair(session, "-first")
+        second_patient, second_clinician = _identity_pair(session, "-second")
+        first_relationship = CareRelationship(
+            patient_id=first_patient.id, clinician_id=first_clinician.id
+        )
+        first_source = SensorSource(
+            patient_id=first_patient.id, name="First replay", kind="replay", provenance="fixture"
+        )
+        second_source = SensorSource(
+            patient_id=second_patient.id,
+            name="Second replay",
+            kind="replay",
+            provenance="fixture",
+        )
+        session.add_all([first_relationship, first_source, second_source])
+        session.flush()
+        first_recording = RecordingSession(
+            source_id=first_source.id,
+            patient_id=first_patient.id,
+            started_at=observed_at,
+            provenance="fixture",
+        )
+        second_recording = RecordingSession(
+            source_id=second_source.id,
+            patient_id=second_patient.id,
+            started_at=observed_at,
+            provenance="fixture",
+        )
+        first_policy = ThresholdPolicy(
+            relationship_id=first_relationship.id,
+            patient_id=first_patient.id,
+            clinician_id=first_clinician.id,
+            ligament="ATFL",
+            metric_name="max_strain",
+            comparator="gte",
+            threshold_value=Decimal("8.0"),
+            unit="demo-unit",
+            version=1,
+            analysis_version="demo-v1",
+            started_at=observed_at,
+        )
+        session.add_all([first_recording, second_recording, first_policy])
+        session.flush()
+        first_reading = SensorReading(
+            session_id=first_recording.id,
+            sequence=0,
+            captured_at=observed_at,
+            channel="ATFL-demo",
+            value=Decimal("8.1"),
+            unit="demo-unit",
+            provenance="fixture",
+        )
+        session.add(first_reading)
+        session.flush()
+        second_patient_id = second_patient.id
+        second_clinician_id = second_clinician.id
+        relationship_id = first_relationship.id
+        first_policy_id = first_policy.id
+        first_reading_id = first_reading.id
+        second_recording_id = second_recording.id
+
+    cross_owner_rows = (
+        RehabPlan(
+            relationship_id=relationship_id,
+            patient_id=second_patient_id,
+            clinician_id=second_clinician_id,
+            title="Cross-owner plan",
+        ),
+        ThresholdPolicy(
+            relationship_id=relationship_id,
+            patient_id=second_patient_id,
+            clinician_id=second_clinician_id,
+            ligament="CFL",
+            metric_name="max_strain",
+            comparator="gte",
+            threshold_value=Decimal("8.0"),
+            unit="demo-unit",
+            version=1,
+            analysis_version="demo-v1",
+            started_at=observed_at,
+        ),
+        MonitoringEvent(
+            patient_id=second_patient_id,
+            policy_id=first_policy_id,
+            session_id=second_recording_id,
+            observed_at=observed_at,
+            observed_value=Decimal("8.1"),
+            unit="demo-unit",
+            analysis_version="demo-v1",
+            explanation="Cross-owner event",
+        ),
+        DerivedMetric(
+            session_id=second_recording_id,
+            reading_id=first_reading_id,
+            measured_at=observed_at,
+            ligament="ATFL",
+            name="max_strain",
+            value=Decimal("8.1"),
+            unit="demo-unit",
+            analysis_version="demo-v1",
+            provenance="cross-owner metric",
+        ),
+    )
+    for cross_owner_row in cross_owner_rows:
+        with pytest.raises(IntegrityError), transaction(factory) as session:
+            session.add(cross_owner_row)
+            session.flush()
 
 
 def test_recording_cannot_claim_another_patients_source(database: tuple[Engine, Config]) -> None:
@@ -453,6 +708,40 @@ def test_postgres_timestamp_and_event_guards() -> None:
             assert second_seed.created_rows == 0
     finally:
         engine.dispose()
+
+
+def test_demo_seed_repeated_runs_preserve_exact_row_identity(
+    database: tuple[Engine, Config],
+) -> None:
+    engine, _ = database
+    factory = _factory(engine)
+
+    with transaction(factory) as session:
+        first = seed_demo_data(session)
+        first_ids = {
+            table.name: frozenset(session.scalars(select(table.c.id)))
+            for table in Base.metadata.sorted_tables
+        }
+
+    with transaction(factory) as session:
+        second = seed_demo_data(session)
+        second_ids = {
+            table.name: frozenset(session.scalars(select(table.c.id)))
+            for table in Base.metadata.sorted_tables
+        }
+
+    assert first.created_rows == 29
+    assert second.created_rows == 0
+    assert second == type(second)(
+        patient_id=first.patient_id,
+        clinician_id=first.clinician_id,
+        relationship_id=first.relationship_id,
+        plan_id=first.plan_id,
+        created_rows=0,
+    )
+    assert second_ids == first_ids
+    assert set(first_ids) == set(Base.metadata.tables)
+    assert sum(map(len, first_ids.values())) == first.created_rows
 
 
 def test_demo_seed_is_complete_and_idempotent(database: tuple[Engine, Config]) -> None:
